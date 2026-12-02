@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Trello RTL Smart Helper",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "description": "Smart extension for RTL support in Trello",
   "permissions": [
     "activeTab",
@@ -12,9 +12,15 @@
   ],
   "content_scripts": [
     {
-      "matches": ["https://trello.com/*"],
-      "js": ["content.js"],
-      "css": ["styles.css"],
+      "matches": [
+        "https://trello.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
       "run_at": "document_start"
     }
   ],

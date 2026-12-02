@@ -1,3 +1,6 @@
+// Enable only during development.
+const TRTL_DEBUG_ENABLED = false;
+
 class TrelloRTLHelper {
     constructor() {
       // RTL language codes
@@ -6,19 +9,34 @@ class TrelloRTLHelper {
       ];
       
       // Regular expressions for detecting RTL and LTR characters
-      this.rtlChars = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
-      this.ltrChars = /[A-Za-z0-9]/;
+      this.rtlChars = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+      this.ltrChars = /[A-Za-z0-9]/g;
       
       // Track processed elements to avoid reprocessing
       this.processedElements = new WeakSet();
+      // Track editors whose direction is locked while actively editing non-empty content
+      this.lockedEditors = new WeakMap();
+      
+      this.trackedSelector = [
+        '.ak-renderer-wrapper',
+        '.ProseMirror',
+        '[data-testid="checklist-container"]',
+        '[data-testid="comment-container"]',
+        '[data-testid="card-name"]',
+        '[data-testid="list-name"]',
+        '.board-tile-details-name'
+      ].join(', ');
       
       this.init();
     }
   
     init() {
-      console.log('🚀 Trello RTL Helper started');
+      if (TRTL_DEBUG_ENABLED) console.log('🚀 Trello RTL Helper started');
       this.processExistingElements();
       this.setupMutationObserver();
+      document.addEventListener('focusin', event => this.handleEditorEvent(event), true);
+      document.addEventListener('input', event => this.handleEditorEvent(event), true);
+      document.addEventListener('compositionend', event => this.handleEditorEvent(event), true);
     }
 
     /**
@@ -106,7 +124,7 @@ class TrelloRTLHelper {
           span.style.setProperty('text-align', 'left', 'important');
         });
         
-        console.log('💻 Applied LTR force to code element:', code.textContent?.substring(0, 50) + '...');
+        if (TRTL_DEBUG_ENABLED) console.log('💻 Applied LTR force to code element:', code.textContent?.substring(0, 50) + '...');
       });
     }
 
@@ -122,7 +140,7 @@ class TrelloRTLHelper {
         if (this.isLatinOnlyLink(link)) {
           // Case 1: <a href="www.yahoo.com">www.yahoo.com</a> → Force LTR
           this.forceLTRDirection(link);
-          console.log('🔗 Applied LTR force to Latin-only link:', text);
+          if (TRTL_DEBUG_ENABLED) console.log('🔗 Applied LTR force to Latin-only link:', text);
         } else {
           // Case 2: <a href="www.yahoo.com">عنوان لینک</a> → Detect based on text
           const direction = this.detectTextDirection(text);
@@ -130,7 +148,7 @@ class TrelloRTLHelper {
           link.classList.add(`${direction}-content`);
           link.style.setProperty('direction', direction, 'important');
           link.style.setProperty('text-align', direction === 'rtl' ? 'right' : 'left', 'important');
-          console.log(`🔗 Applied ${direction.toUpperCase()} to link: "${text}" (href: ${href})`);
+          if (TRTL_DEBUG_ENABLED) console.log(`🔗 Applied ${direction.toUpperCase()} to link: "${text}" (href: ${href})`);
         }
       });
     }
@@ -139,32 +157,101 @@ class TrelloRTLHelper {
      * Apply direction to element with cleanup of previous classes
      */
     applyDirection(element, direction) {
-      // Remove previous classes
-      element.classList.remove('rtl-content', 'ltr-content');
-      
-      // Add new class
-      element.classList.add(`${direction}-content`);
-      
-      // Set direction directly
-      element.style.direction = direction;
-      
-      // Special handling for card-name, list-name, and board-tile-details-name
-      if (element.hasAttribute('data-testid')) {
-        const testId = element.getAttribute('data-testid');
-        if (testId === 'card-name' || testId === 'list-name') {
-          element.style.textAlign = direction === 'rtl' ? 'right' : 'left';
-        }
+      const targetClass = `${direction}-content`;
+      const oppositeClass = direction === 'rtl' ? 'ltr-content' : 'rtl-content';
+      const targetAlign = direction === 'rtl' ? 'right' : 'left';
+
+      // Avoid redundant DOM mutations if direction and class are already applied
+      if (!element.classList.contains(targetClass) || element.classList.contains(oppositeClass)) {
+        element.classList.remove('rtl-content', 'ltr-content');
+        element.classList.add(targetClass);
       }
-      
-      // Special handling for board-tile-details-name class
-      if (element.classList && element.classList.contains('board-tile-details-name')) {
-        element.style.textAlign = direction === 'rtl' ? 'right' : 'left';
+
+      if (element.style.direction !== direction) {
+        element.style.direction = direction;
       }
-  
+
+      // Special handling for card-name, list-name, board-tile-details-name, and editor elements
+      const testId = element.hasAttribute('data-testid') ? element.getAttribute('data-testid') : null;
+      const needsExplicitAlign =
+        testId === 'card-name' ||
+        testId === 'list-name' ||
+        (element.classList && (
+          element.classList.contains('board-tile-details-name') ||
+          element.classList.contains('ProseMirror')
+        ));
+
+      if (needsExplicitAlign && element.style.textAlign !== targetAlign) {
+        element.style.textAlign = targetAlign;
+      }
+
       // Mark as processed
       this.processedElements.add(element);
     }
+
+    /**
+     * Check whether an element is an editable rich-text or text input area
+     */
+    isEditorElement(element) {
+      if (!element || !element.classList) return false;
+      if (element.classList.contains('ProseMirror') || element.classList.contains('ak-editor-content-area')) {
+        return true;
+      }
+      const tag = element.tagName ? element.tagName.toLowerCase() : '';
+      return tag === 'textarea' || tag === 'input' || element.isContentEditable;
+    }
+
+    /**
+     * Process rich-text editor elements (.ProseMirror / .ak-editor-content-area)
+     * Keeps direction stable while the user is actively editing non-empty text.
+     */
+    handleEditorEvent(event) {
+      const editor = event.target.closest?.('.ProseMirror');
+      if (editor) this.processEditorElement(editor, event);
+    }
+
+    getEditorText(element) {
+      // Ignore ProseMirror decorations, placeholders and embedded UI labels.
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const parts = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const excluded = node.parentElement?.closest(
+          '[contenteditable="false"], .ProseMirror-widget, .placeholder:not(p), [aria-hidden="true"], [role="toolbar"], [role="button"]'
+        );
+        // A placeholder attribute on an actual paragraph is not itself a widget.
+        if (excluded && excluded !== element && element.contains(excluded)) {
+          continue;
+        }
+        parts.push(node.nodeValue || '');
+      }
+      return parts.join('').trim();
+    }
+
+    processEditorElement(element, event) {
+      if (!element.matches('.ProseMirror')) return;
+      const text = this.getEditorText(element);
+      // Keep the direction for the lifetime of this editor, including selection,
+      // toolbar focus, temporary empty DOM and manual reprocessing.
+      let direction = this.lockedEditors.get(element);
+      if (!direction) {
+        // Input data is useful when the editor has not yet committed its DOM.
+        const inputText = typeof event?.data === 'string' ? event.data : '';
+        const meaningfulText = /[\p{L}]/u.test(text) ? text : inputText;
+        if (!/[\p{L}]/u.test(meaningfulText)) return;
+        direction = this.detectTextDirection(meaningfulText);
+        this.lockedEditors.set(element, direction);
+      }
+      if (!direction) return;
+      // Dedicated class: never propagate direction to the surrounding UI.
+      const targetClass = `trello-editor-${direction}`;
+      const opposite = direction === 'rtl' ? 'trello-editor-ltr' : 'trello-editor-rtl';
+      if (element.classList.contains(opposite)) element.classList.remove(opposite);
+      if (!element.classList.contains(targetClass)) element.classList.add(targetClass);
+      this.processedElements.add(element);
+    }
   
+
     /**
      * Process ak-renderer-wrapper element
      */
@@ -239,7 +326,7 @@ class TrelloRTLHelper {
       const direction = this.detectTextDirection(textContent);
       this.applyDirection(element, direction);
       
-      console.log(`📝 Processed list-name: "${textContent}" → ${direction}`);
+      if (TRTL_DEBUG_ENABLED) console.log(`📝 Processed list-name: "${textContent}" → ${direction}`);
     }
 
     /**
@@ -250,13 +337,16 @@ class TrelloRTLHelper {
       const direction = this.detectTextDirection(textContent);
       this.applyDirection(element, direction);
       
-      console.log(`🗂️ Processed board-tile-details-name: "${textContent}" → ${direction}`);
+      if (TRTL_DEBUG_ENABLED) console.log(`🗂️ Processed board-tile-details-name: "${textContent}" → ${direction}`);
     }
   
     /**
      * Extract text from element
      */
     getElementText(element) {
+      if (typeof element.value === 'string') {
+        return element.value;
+      }
       return element.textContent || element.innerText || '';
     }
   
@@ -270,6 +360,14 @@ class TrelloRTLHelper {
       if (this.processedElements.has(element)) return;
   
       try {
+        // Check for rich-text editor elements (.ProseMirror / .ak-editor-content-area)
+        if (element.classList && (
+          element.classList.contains('ProseMirror')
+        )) {
+          this.processEditorElement(element);
+          return;
+        }
+
         // Check for ak-renderer-wrapper
         if (element.classList && element.classList.contains('ak-renderer-wrapper')) {
           this.processAkRendererWrapper(element);
@@ -311,6 +409,7 @@ class TrelloRTLHelper {
     processExistingElements() {
       const selectors = [
         '.ak-renderer-wrapper',
+        '.ProseMirror',
         '[data-testid="checklist-container"]',
         '[data-testid="comment-container"]',
         '[data-testid="card-name"]',
@@ -321,7 +420,7 @@ class TrelloRTLHelper {
       selectors.forEach(selector => {
         try {
           const elements = document.querySelectorAll(selector);
-          console.log(`🔍 Found ${elements.length} elements with selector: ${selector}`);
+          if (TRTL_DEBUG_ENABLED) console.log(`🔍 Found ${elements.length} elements with selector: ${selector}`);
           elements.forEach(element => this.processElement(element));
         } catch (error) {
           console.warn(`⚠️ Error processing ${selector}:`, error);
@@ -347,9 +446,7 @@ class TrelloRTLHelper {
               
               // Check child elements
               if (node.querySelectorAll) {
-                const childElements = node.querySelectorAll(
-                  '.ak-renderer-wrapper, [data-testid="checklist-container"], [data-testid="comment-container"], [data-testid="card-name"], [data-testid="list-name"], .board-tile-details-name'
-                );
+                const childElements = node.querySelectorAll(this.trackedSelector);
                 childElements.forEach(child => this.processElement(child));
               }
             }
@@ -357,21 +454,24 @@ class TrelloRTLHelper {
   
           // Check content changes
           if (mutation.type === 'childList' || mutation.type === 'characterData') {
-            const target = mutation.target;
-            if (target.nodeType === Node.ELEMENT_NODE && 
-                target.closest && 
-                target.closest('.ak-renderer-wrapper, [data-testid="checklist-container"], [data-testid="comment-container"], [data-testid="card-name"], [data-testid="list-name"], .board-tile-details-name')) {
-              hasChanges = true;
-              const closestElement = target.closest('.ak-renderer-wrapper, [data-testid="checklist-container"], [data-testid="comment-container"], [data-testid="card-name"], [data-testid="list-name"], .board-tile-details-name');
-              // Remove from processed elements to force reprocessing
-              this.processedElements.delete(closestElement);
-              this.processElement(closestElement);
+            const targetEl = mutation.target.nodeType === Node.ELEMENT_NODE
+              ? mutation.target
+              : mutation.target.parentElement;
+
+            if (targetEl && targetEl.closest) {
+              const closestElement = targetEl.closest(this.trackedSelector);
+              if (closestElement) {
+                hasChanges = true;
+                // Remove from processed elements to force reprocessing
+                this.processedElements.delete(closestElement);
+                this.processElement(closestElement);
+              }
             }
           }
         });
   
         if (hasChanges) {
-          console.log('📝 Changes detected, reprocessing...');
+          if (TRTL_DEBUG_ENABLED) console.log('📝 Changes detected, reprocessing...');
         }
       });
   
@@ -379,12 +479,10 @@ class TrelloRTLHelper {
       observer.observe(document.body, {
         childList: true,
         subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['data-testid', 'class']
+        characterData: true
       });
   
-      console.log('👁️ MutationObserver set up');
+      if (TRTL_DEBUG_ENABLED) console.log('👁️ MutationObserver set up');
     }
   
     /**
@@ -393,7 +491,7 @@ class TrelloRTLHelper {
     reprocessAll() {
       this.processedElements = new WeakSet();
       this.processExistingElements();
-      console.log('🔄 All elements reprocessed');
+      if (TRTL_DEBUG_ENABLED) console.log('🔄 All elements reprocessed');
     }
   
     /**
@@ -401,13 +499,13 @@ class TrelloRTLHelper {
      */
     processAllListNames() {
       const listNames = document.querySelectorAll('[data-testid="list-name"]');
-      console.log(`🏷️ Processing ${listNames.length} list names`);
+      if (TRTL_DEBUG_ENABLED) console.log(`🏷️ Processing ${listNames.length} list names`);
       
       listNames.forEach((listName, index) => {
         const text = this.getElementText(listName);
         const direction = this.detectTextDirection(text);
         this.applyDirection(listName, direction);
-        console.log(`List ${index + 1}: "${text}" → ${direction}`);
+        if (TRTL_DEBUG_ENABLED) console.log(`List ${index + 1}: "${text}" → ${direction}`);
       });
     }
 
@@ -416,13 +514,13 @@ class TrelloRTLHelper {
      */
     processAllBoardTileNames() {
       const boardTileNames = document.querySelectorAll('.board-tile-details-name');
-      console.log(`🗂️ Processing ${boardTileNames.length} board tile detail names`);
+      if (TRTL_DEBUG_ENABLED) console.log(`🗂️ Processing ${boardTileNames.length} board tile detail names`);
       
       boardTileNames.forEach((element, index) => {
         const text = this.getElementText(element);
         const direction = this.detectTextDirection(text);
         this.applyDirection(element, direction);
-        console.log(`Board tile ${index + 1}: "${text}" → ${direction}`);
+        if (TRTL_DEBUG_ENABLED) console.log(`Board tile ${index + 1}: "${text}" → ${direction}`);
       });
     }
 
@@ -431,11 +529,11 @@ class TrelloRTLHelper {
      */
     processAllCodeElements() {
       const codeElements = document.querySelectorAll('.ak-renderer-wrapper code');
-      console.log(`💻 Force processing ${codeElements.length} code elements`);
+      if (TRTL_DEBUG_ENABLED) console.log(`💻 Force processing ${codeElements.length} code elements`);
       
       codeElements.forEach((code, index) => {
         this.forceLTRDirection(code);
-        console.log(`Code ${index + 1}: Forced LTR direction`);
+        if (TRTL_DEBUG_ENABLED) console.log(`Code ${index + 1}: Forced LTR direction`);
       });
     }
 
@@ -444,7 +542,7 @@ class TrelloRTLHelper {
      */
     processAllAnchorElements() {
       const anchorElements = document.querySelectorAll('.ak-renderer-wrapper a');
-      console.log(`🔗 Processing ${anchorElements.length} anchor elements`);
+      if (TRTL_DEBUG_ENABLED) console.log(`🔗 Processing ${anchorElements.length} anchor elements`);
       
       anchorElements.forEach((anchor, index) => {
         const href = anchor.getAttribute('href') || '';
@@ -452,14 +550,14 @@ class TrelloRTLHelper {
         
         if (this.isLatinOnlyLink(anchor)) {
           this.forceLTRDirection(anchor);
-          console.log(`Anchor ${index + 1}: "${text}" → LTR (Latin-only)`);
+          if (TRTL_DEBUG_ENABLED) console.log(`Anchor ${index + 1}: "${text}" → LTR (Latin-only)`);
         } else {
           const direction = this.detectTextDirection(text);
           anchor.classList.remove('rtl-content', 'ltr-content', 'force-ltr');
           anchor.classList.add(`${direction}-content`);
           anchor.style.setProperty('direction', direction, 'important');
           anchor.style.setProperty('text-align', direction === 'rtl' ? 'right' : 'left', 'important');
-          console.log(`Anchor ${index + 1}: "${text}" → ${direction.toUpperCase()} (text-based)`);
+          if (TRTL_DEBUG_ENABLED) console.log(`Anchor ${index + 1}: "${text}" → ${direction.toUpperCase()} (text-based)`);
         }
       });
     }
@@ -498,7 +596,7 @@ class TrelloRTLHelper {
   const urlObserver = new MutationObserver(() => {
     if (location.href !== currentUrl) {
       currentUrl = location.href;
-      console.log('🔄 URL changed, reprocessing in 1 second...');
+      if (TRTL_DEBUG_ENABLED) console.log('🔄 URL changed, reprocessing in 1 second...');
       setTimeout(() => {
         initTrelloRTL();
       }, 1000);
@@ -528,4 +626,4 @@ class TrelloRTLHelper {
     }
   });
   
-  console.log('✅ Trello RTL Helper ready');
+  if (TRTL_DEBUG_ENABLED) console.log('✅ Trello RTL Helper ready');

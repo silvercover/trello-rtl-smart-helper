@@ -23,14 +23,15 @@ document.addEventListener('DOMContentLoaded', function() {
 
 // Function that will be injected into the page
 function reprocessExtension() {
+    const DEBUG = false;
     if (window.trelloRTLHelper) {
         window.trelloRTLHelper.reprocessAll();
-        console.log('🔄 Reprocessing completed');
+        if (DEBUG) console.log('🔄 Reprocessing completed');
     } else {
         // Initialize if not exists
         if (typeof TrelloRTLHelper !== 'undefined') {
             window.trelloRTLHelper = new TrelloRTLHelper();
-            console.log('🚀 Trello RTL Helper initialized');
+            if (DEBUG) console.log('🚀 Trello RTL Helper initialized');
         }
     }
 }
